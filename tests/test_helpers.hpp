@@ -151,6 +151,8 @@ inline bool recvExact(int fd, std::string* out, std::size_t n_bytes, int timeout
         ssize_t r = ::recv(fd, tmp, need, 0);
         if (r > 0) {
             out->append(tmp, static_cast<std::size_t>(r));
+            int quickack = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickack, sizeof(quickack));
         } else if (r == 0) {
             return false;
         } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -185,6 +187,8 @@ inline std::string recvUntilEof(int fd, int timeout_ms = 2000, bool* saw_eof = n
         ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
         if (r > 0) {
             out.append(tmp, static_cast<std::size_t>(r));
+            int quickack = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &quickack, sizeof(quickack));
         } else if (r == 0) {
             if (saw_eof) {
                 *saw_eof = true;

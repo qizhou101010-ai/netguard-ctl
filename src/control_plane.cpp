@@ -358,15 +358,24 @@ void ControlPlaneServer::finishHttpReply(const TcpConnectionPtr& conn,
                                          bool keep_alive,
                                          HttpResponse resp) {
     resp.keep_alive = keep_alive;
-    sess->ready_replies.emplace(seq, QueuedReply{std::move(resp), head_only, keep_alive});
+    sess->ready_replies.push_back(QueuedReply{seq, std::move(resp), head_only, keep_alive});
 
     while (conn->isConnected()) {
-        auto it = sess->ready_replies.find(sess->next_send_seq);
-        if (it == sess->ready_replies.end()) {
+        std::size_t found_idx = sess->ready_replies.size();
+        for (std::size_t i = 0; i < sess->ready_replies.size(); ++i) {
+            if (sess->ready_replies[i].seq == sess->next_send_seq) {
+                found_idx = i;
+                break;
+            }
+        }
+        if (found_idx == sess->ready_replies.size()) {
             break;
         }
-        QueuedReply item = std::move(it->second);
-        sess->ready_replies.erase(it);
+        QueuedReply item = std::move(sess->ready_replies[found_idx]);
+        if (found_idx + 1 != sess->ready_replies.size()) {
+            sess->ready_replies[found_idx] = std::move(sess->ready_replies.back());
+        }
+        sess->ready_replies.pop_back();
         sess->next_send_seq += 1;
         if (sess->in_flight_http > 0) {
             sess->in_flight_http -= 1;

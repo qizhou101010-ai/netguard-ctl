@@ -107,13 +107,16 @@ private:
     };
 
     struct QueuedReply {
+        uint64_t seq{0};
         HttpResponse response;
         bool head_only{false};
         bool keep_alive{true};
     };
 
     struct ConnectionSession {
-        explicit ConnectionSession(const HttpCodecConfig& http_cfg) : http_parser(http_cfg) {}
+        explicit ConnectionSession(const HttpCodecConfig& http_cfg) : http_parser(http_cfg) {
+            ready_replies.reserve(16);
+        }
 
         Protocol proto{Protocol::kUndetermined};
         HttpParser http_parser;
@@ -121,7 +124,7 @@ private:
         uint64_t next_send_seq{0};
         std::size_t in_flight_http{0};
         bool closing_after_response{false};
-        std::unordered_map<uint64_t, QueuedReply> ready_replies;
+        std::vector<QueuedReply> ready_replies;
     };
 
     void onConnection(TcpConnectionPtr conn);

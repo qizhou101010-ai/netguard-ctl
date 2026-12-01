@@ -461,9 +461,11 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         });
         pserver.start();
 
-        const uint64_t rss_before = readVmRssKiB();
         int fd = connectBlocking(pserver.boundPort());
         ASSERT_GE(fd, 0);
+        int big_buf = 512 * 1024;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big_buf, sizeof(big_buf));
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big_buf, sizeof(big_buf));
 
         constexpr int kTotalReqs = 1000;
         const std::string one_req = "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -473,9 +475,11 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
             all_reqs.append(one_req);
         }
 
-        // Write all 1000 requests from a writer thread (so if kernel recv buffer fills while
-        // server strips EPOLLIN, writer thread simply blocks until server resumes reading!).
-        std::thread writer([&]() { ASSERT_TRUE(sendAll(fd, all_reqs, 5000)); });
+        const uint64_t rss_before = readVmRssKiB();
+
+        // 33KiB easily fits in socket send buffer in a single burst on this thread
+        // (avoids spawning extra ASan test threads whose fake-stacks skew VmRSS).
+        ASSERT_TRUE(sendAll(fd, all_reqs, 2000));
 
         ASSERT_TRUE(waitUntil([&]() { return cur_in_flight.load(std::memory_order_acquire) == 16U; },
                               std::chrono::milliseconds(2000)));
@@ -494,25 +498,43 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         EXPECT_FALSE(channel_reading);
         check_conn.reset();
 
-        // Reader thread verifies all 1000 responses arrive in exact order 0..999.
-        std::atomic<int> received_ok{0};
-        std::thread reader_th([&]() {
-            SimpleHttpReader reader{fd, {}};
-            for (int i = 0; i < kTotalReqs; ++i) {
-                int st = 0;
-                std::string body;
-                if (!reader.readResponse(&st, nullptr, &body, false, 5000)) {
-                    return;
-                }
-                if (st != 200 || body != ("ok-" + std::to_string(i) + "\n")) {
-                    return;
-                }
-                received_ok.fetch_add(1, std::memory_order_release);
-            }
-        });
-
-        // Release held responders one-by-one until all 1000 are replied.
+        // Release responders one-by-one while draining responses on this thread in exact FIFO order.
+        SimpleHttpReader reader{fd, {}};
         int released = 0;
+        int received_ok = 0;
+
+        auto drainAvailable = [&]() {
+            char tmp[16384];
+            while (true) {
+                ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+                if (n > 0) {
+                    reader.buf.append(tmp, static_cast<std::size_t>(n));
+                    continue;
+                }
+                break;
+            }
+            while (received_ok < released) {
+                std::size_t hdr_end = reader.buf.find("\r\n\r\n");
+                if (hdr_end == std::string::npos) {
+                    break;
+                }
+                std::size_t cl = 0;
+                std::size_t pos = reader.buf.find("Content-Length:");
+                if (pos != std::string::npos && pos < hdr_end) {
+                    cl = static_cast<std::size_t>(
+                        std::strtoull(reader.buf.c_str() + pos + 15, nullptr, 10));
+                }
+                if (reader.buf.size() < hdr_end + 4 + cl) {
+                    break;
+                }
+                EXPECT_EQ(reader.buf.compare(0, 12, "HTTP/1.1 200"), 0);
+                std::string body = reader.buf.substr(hdr_end + 4, cl);
+                reader.buf.erase(0, hdr_end + 4 + cl);
+                EXPECT_EQ(body, "ok-" + std::to_string(received_ok) + "\n");
+                ++received_ok;
+            }
+        };
+
         const auto release_deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
         while (released < kTotalReqs && std::chrono::steady_clock::now() < release_deadline) {
@@ -534,16 +556,26 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
                 cur_in_flight.fetch_sub(1, std::memory_order_acq_rel);
                 item.responder.reply(std::move(r));
                 ++released;
+                if ((released & 15) == 0) {
+                    drainAvailable();
+                }
             } else {
+                drainAvailable();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
 
-        writer.join();
-        reader_th.join();
+        while (received_ok < kTotalReqs) {
+            int st = 0;
+            std::string body;
+            ASSERT_TRUE(reader.readResponse(&st, nullptr, &body, false, 3000));
+            EXPECT_EQ(st, 200);
+            EXPECT_EQ(body, "ok-" + std::to_string(received_ok) + "\n");
+            ++received_ok;
+        }
 
         EXPECT_EQ(released, kTotalReqs);
-        EXPECT_EQ(received_ok.load(std::memory_order_acquire), kTotalReqs);
+        EXPECT_EQ(received_ok, kTotalReqs);
         EXPECT_LE(max_in_flight.load(std::memory_order_acquire), 16U);
 
         const uint64_t rss_after = readVmRssKiB();

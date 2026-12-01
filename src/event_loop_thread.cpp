@@ -41,13 +41,13 @@ void EventLoopThread::stopAndJoin() {
     if (!started_ || joined_) {
         return;
     }
-    EventLoop* lp = nullptr;
     {
+        // Hold mutex_ across loop_->quit() so threadFunc() cannot exit and destroy
+        // EventLoop (closing wakeup_fd_) while wakeup() is writing to wakeup_fd_.
         std::lock_guard<std::mutex> lk(mutex_);
-        lp = loop_;
-    }
-    if (lp != nullptr) {
-        lp->quit();
+        if (loop_ != nullptr) {
+            loop_->quit();
+        }
     }
     if (thread_.joinable()) {
         thread_.join();

@@ -427,12 +427,14 @@ TEST(ReactorEdgeTest, GracefulStop_AllFdsReturnedAndLogsDrained) {
         EXPECT_EQ(server.logger()->logWrittenTotal(), static_cast<uint64_t>(kConns));
     }
 
-    std::ifstream ifs(log_path);
     std::size_t line_count = 0;
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (!line.empty()) {
-            ++line_count;
+    {
+        std::ifstream ifs(log_path);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) {
+                ++line_count;
+            }
         }
     }
     EXPECT_EQ(line_count, 40U);

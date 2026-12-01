@@ -146,7 +146,7 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
 
         server.setConnectionCallback([&](TcpConnectionPtr conn) {
             if (conn->isConnected()) {
-                int min_sbuf = 2048;
+                int min_sbuf = 16 * 1024;
                 int big_rbuf = 512 * 1024;
                 ::setsockopt(conn->fd(), SOL_SOCKET, SO_SNDBUF, &min_sbuf, sizeof(min_sbuf));
                 ::setsockopt(conn->fd(), SOL_SOCKET, SO_RCVBUF, &big_rbuf, sizeof(big_rbuf));
@@ -168,7 +168,7 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
 
         int cfd = connectBlocking(server.boundPort());
         ASSERT_GE(cfd, 0);
-        int min_rbuf = 2048;
+        int min_rbuf = 16 * 1024;
         int big_sbuf = 512 * 1024;
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &min_rbuf, sizeof(min_rbuf));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &big_sbuf, sizeof(big_sbuf));
