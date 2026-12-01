@@ -1,0 +1,17 @@
+=== netguard-ctl M3 Environment Header ===
+Date: 2026-12-01T19:16:31+08:00
+Kernel: Linux ubuntu-desktop-lts 5.15.0-194-generic #204-Ubuntu SMP Wed Sep 2 13:09:23 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+CPU: model name	: 13th Gen Intel(R) Core(TM) i7-13650HX (nproc=10)
+cpupower: analyzing CPU 0:   Unable to determine current policy unavailable
+Turbo: unknown
+ulimit -n: 65536
+tcp_rmem: 4096	131072	6291456
+tcp_wmem: 4096	16384	4194304
+tcp_tw_reuse (ng_srv): 0
+tcp_tw_reuse (ng_cli): 0
+somaxconn (ng_srv): 4096
+ip_local_port_range (ng_cli): 32768 60999 (4-IP ceiling=1882.1/s, target=1317/s)
+Client IPs (short): 4 (10.200.1.2..10.200.1.5)
+CPU Pins: accept=0 io=1,2,3,4 io_minus1=1,2,3 log=5 client=6,7,8,9
+SLO: 128B Keep-Alive P99<=1000us P999<=5000us; 4KiB P99<=2000us
+Warmup: 10s, Measure: 30s, Path: veth
