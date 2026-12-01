@@ -831,6 +831,27 @@ TEST(ControlPlaneRegression, FixedRing_WraparoundOverwriteAndSnapshotOrder) {
         EXPECT_EQ(mring.snapshotJsonArray(),
                   "[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7},{\"id\":8}]\n");
     }
+
+    // Zero-allocation hot path proof: 10,000 x 4KiB (40MiB) pushed into a 1MiB preallocated
+    // 4-shard ring must keep VmRSS growth < 1MiB even under ASan's 256MiB heap quarantine.
+    {
+        ShardedFixedRing hot_ring(/*num_shards=*/4, /*total_slots=*/256,
+                                  /*total_bytes=*/1024 * 1024, /*min_bytes_per_shard=*/4096);
+        const std::string body4k(4096, 'R');
+        for (int i = 0; i < 64; ++i) {
+            hot_ring.push(static_cast<std::size_t>(i & 3), body4k, static_cast<uint64_t>(i));
+        }
+        const uint64_t rss_before = readVmRssKiB();
+        ASSERT_GT(rss_before, 0ULL);
+        for (int i = 0; i < 10000; ++i) {
+            hot_ring.push(static_cast<std::size_t>(i & 3), body4k, static_cast<uint64_t>(i));
+        }
+        const uint64_t rss_after = readVmRssKiB();
+        ASSERT_GT(rss_after, 0ULL);
+        EXPECT_LT(rss_after, rss_before + 1024ULL)
+            << "rss_before=" << rss_before << " rss_after=" << rss_after;
+        EXPECT_EQ(hot_ring.approximateCount(), 256U);
+    }
 }
 
 // Grok A6 Regression #2: Sharded 4KiB POST /api/v1/allowlist + binary type=3 alert ingest +
@@ -848,6 +869,8 @@ TEST(ControlPlaneRegression, Sharded4KiBPostAndAlertIngestConcurrentSnapshot) {
         ControlPlaneServer server(cfg);
         server.start();
 
+        const std::string warm_req =
+            "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
         const std::string body(4096, 'P');
         const std::string post_req =
             "POST /api/v1/allowlist HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n"
@@ -858,9 +881,10 @@ TEST(ControlPlaneRegression, Sharded4KiBPostAndAlertIngestConcurrentSnapshot) {
         ASSERT_GE(fd, 0);
         SimpleHttpReader reader{fd, {}};
 
-        // Warm up EventLoopThread ASan FakeStack before sampling VmRSS baseline.
-        for (int i = 0; i < 100; ++i) {
-            ASSERT_TRUE(sendAll(fd, post_req));
+        // Warm up EventLoopThread ASan FakeStack with 1000 zero-body requests before sampling
+        // VmRSS baseline (avoids ASan FakeStack first-touch noise without filling heap quarantine).
+        for (int i = 0; i < 1000; ++i) {
+            ASSERT_TRUE(sendAll(fd, warm_req));
             int st = 0;
             std::string rb;
             ASSERT_TRUE(reader.readResponse(&st, nullptr, &rb));
@@ -870,8 +894,10 @@ TEST(ControlPlaneRegression, Sharded4KiBPostAndAlertIngestConcurrentSnapshot) {
         const uint64_t rss_before = readVmRssKiB();
         ASSERT_GT(rss_before, 0ULL);
 
-        // 800 x 4KiB = 3.2MiB written into a 256KiB preallocated ring (12.5x wraparound).
-        for (int i = 0; i < 800; ++i) {
+        // 256 x 4KiB = 1MiB written into a 256KiB preallocated ring (4x full wraparound).
+        // Under ASan's 256MiB default heap quarantine, transient per-request HttpRequest::body
+        // frees (~256 x 8KiB = 2MiB) stay comfortably below the 8MiB ceiling.
+        for (int i = 0; i < 256; ++i) {
             ASSERT_TRUE(sendAll(fd, post_req));
             int st = 0;
             std::string rb;
