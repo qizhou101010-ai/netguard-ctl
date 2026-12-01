@@ -57,10 +57,12 @@ void Channel::disableAll() {
 }
 
 void Channel::remove() {
+    removed_ = true;
     loop_->removeChannel(this);
 }
 
 void Channel::update() {
+    removed_ = false;
     loop_->updateChannel(this);
 }
 
@@ -85,7 +87,7 @@ void Channel::handleEventWithGuard() {
         }
     }
 
-    if (!added_to_epoll_) {
+    if (removed_) {
         return;
     }
 
@@ -95,7 +97,7 @@ void Channel::handleEventWithGuard() {
         }
     }
 
-    if (!added_to_epoll_) {
+    if (removed_) {
         return;
     }
 
@@ -106,7 +108,7 @@ void Channel::handleEventWithGuard() {
         }
     }
 
-    if (!added_to_epoll_) {
+    if (removed_) {
         return;
     }
 
@@ -131,15 +133,15 @@ void Channel::handlePendingReady(uint8_t mask) {
 
 void Channel::handlePendingReadyWithGuard(uint8_t mask) {
     if ((mask & kPendingRead) != 0) {
-        if (added_to_epoll_ && isReading() && read_callback_) {
+        if (!removed_ && isReading() && read_callback_) {
             read_callback_();
         }
     }
 
     if ((mask & kPendingWrite) != 0) {
-        // Note: Write-quantum re-enqueue does NOT require EPOLLOUT to be armed
-        // (EPOLLOUT is only armed when sendmsg encounters EAGAIN).
-        if (added_to_epoll_ && write_callback_) {
+        // Write-quantum re-enqueue does NOT require EPOLLOUT to be armed, and remains valid
+        // even after peer half-close disables EPOLLIN (leaving epoll events_ == 0).
+        if (!removed_ && write_callback_) {
             write_callback_();
         }
     }

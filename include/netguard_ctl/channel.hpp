@@ -75,6 +75,7 @@ private:
     uint32_t events_{0};
     uint32_t revents_{0};
     bool added_to_epoll_{false};
+    bool removed_{false};
     uint8_t pending_mask_{0};
 
     std::weak_ptr<void> tie_;

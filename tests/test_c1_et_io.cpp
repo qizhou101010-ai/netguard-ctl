@@ -513,7 +513,7 @@ TEST(ReactorEdgeTest, PeerHalfClose_DrainsFullResponse) {
     std::string got = recvUntilEof(cfd, 2000, &saw_eof);
     EXPECT_TRUE(saw_eof);
     EXPECT_EQ(got.size(), expected_resp.size());
-    EXPECT_EQ(got, expected_resp);
+    EXPECT_TRUE(got == expected_resp);
 
     ASSERT_TRUE(waitUntil([&]() {
         std::lock_guard<std::mutex> lk(order_mu);

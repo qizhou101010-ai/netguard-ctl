@@ -68,8 +68,8 @@ void EventLoopThread::threadFunc() {
     {
         std::lock_guard<std::mutex> lk(mutex_);
         loop_ = &loop;
+        cv_.notify_one();
     }
-    cv_.notify_one();
 
     loop.loop();
 

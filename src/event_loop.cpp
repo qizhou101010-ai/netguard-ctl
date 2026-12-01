@@ -205,19 +205,20 @@ void EventLoop::runInLoopSync(Functor cb) {
         cb();
         return;
     }
-    std::mutex m;
-    std::condition_variable cv;
-    bool done = false;
-    queueInLoop([&]() {
-        cb();
-        {
-            std::lock_guard<std::mutex> lk(m);
-            done = true;
-        }
-        cv.notify_one();
+    struct SyncState {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done{false};
+    };
+    auto state = std::make_shared<SyncState>();
+    queueInLoop([state, fn = std::move(cb)]() {
+        fn();
+        std::lock_guard<std::mutex> lk(state->m);
+        state->done = true;
+        state->cv.notify_one();
     });
-    std::unique_lock<std::mutex> lk(m);
-    cv.wait(lk, [&]() { return done; });
+    std::unique_lock<std::mutex> lk(state->m);
+    state->cv.wait(lk, [&]() { return state->done; });
 }
 
 void EventLoop::wakeup() {
