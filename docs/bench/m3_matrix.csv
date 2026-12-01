@@ -1,0 +1,12 @@
+config,path,proto,mode,conns,payload,pipeline,qps,p50_us,p99_us,p999_us,max_us,high_water,log_drop,cli_tw_delta,srv_tw_delta,srv_tw_after,listen_overflows,listen_drops,syncookies,cli_eaddrnotavail,cli_emfile,validity
+R1_http_1k_128B,veth,http,keepalive,1000,128,1,137238.0,7131,10975,15175,57362,0,0,0,0,0,0,0,0,0,0,VALID
+RN_http_1k_128B,veth,http,keepalive,1000,128,1,788304.0,1168,2727,3499,14470,0,0,0,0,0,0,0,0,0,0,VALID
+RN_minus1_http_1k_128B,veth,http,keepalive,1000,128,1,352472.0,2603,6403,19391,50552,0,0,0,0,0,0,0,0,0,0,VALID
+RN_reuseport_1k_128B,veth,http,keepalive,1000,128,1,613041.0,1475,3819,7391,39116,0,0,3,0,0,0,0,0,0,0,VALID
+RN_http_1k_4KiB,veth,http,keepalive,1000,4096,1,352007.0,2551,6403,28703,57885,0,0,0,0,0,0,0,0,0,0,VALID
+RN_minus1_http_1k_4KiB,veth,http,keepalive,1000,4096,1,244550.0,3837,9807,27663,48401,0,0,-3,0,0,0,0,0,0,0,VALID
+RN_binary_1k_128B,veth,binary,keepalive,1000,128,1,726969.0,1270,2941,4511,47543,0,0,0,0,0,0,0,0,0,0,VALID
+RN_L0_tmpfs,veth,http,keepalive,1000,128,1,661996.0,1348,3517,7879,39046,0,0,0,0,0,0,0,0,0,0,VALID
+RN_Lsync_tmpfs,veth,http,keepalive,1000,128,1,477019.0,1851,5075,23119,58048,0,0,0,0,0,0,0,0,0,0,VALID
+RN_Lasync_tmpfs,veth,http,keepalive,1000,128,1,599817.0,1492,3783,23135,48173,0,0,0,0,0,0,0,0,0,0,VALID
+RN_short_noreuse_4ip,veth,http,short,64,128,1,1317.1,838,10975,31327,53125,0,0,32768,0,0,0,0,0,0,0,VALID
