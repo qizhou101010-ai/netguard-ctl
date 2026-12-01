@@ -1,0 +1,15 @@
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.out
+*.log
+*.csv
+*.svg
+*.data
+*.data.old
+.vscode/
+.idea/
+compile_commands.json

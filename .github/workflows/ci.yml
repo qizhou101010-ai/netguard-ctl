@@ -1,0 +1,126 @@
+name: CI (ASAN+UBSAN / TSan / Release Smoke & ARM64 QEMU)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  asan-ubsan:
+    name: Ubuntu 24.04 (ASAN + UBSAN)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libgtest-dev
+
+      - name: Configure & Build (ASAN + UBSAN)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DNETGUARD_CTL_ENABLE_ASAN=ON \
+            -DNETGUARD_CTL_BUILD_TESTS=ON \
+            -DNETGUARD_CTL_BUILD_BENCH=ON
+          cmake --build build-asan --parallel
+
+      - name: Run C1-C5 & C01-C14 Test Suite (ASAN + UBSAN)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ./build-asan/netguard_ctl_tests --gtest_color=yes
+
+      - name: Repeat Flakiness Stress (3x)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ./build-asan/netguard_ctl_tests --gtest_repeat=3 --gtest_break_on_failure
+
+  tsan:
+    name: Ubuntu 24.04 (ThreadSanitizer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libgtest-dev
+
+      - name: Configure & Build (TSan)
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DNETGUARD_CTL_ENABLE_TSAN=ON \
+            -DNETGUARD_CTL_BUILD_TESTS=ON \
+            -DNETGUARD_CTL_BUILD_BENCH=OFF
+          cmake --build build-tsan --parallel
+
+      - name: Run Full Test Suite Under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          ./build-tsan/netguard_ctl_tests --gtest_color=yes
+
+  release-and-arm64:
+    name: Release M3 Smoke & ARM64 Cross-Compile (QEMU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native + aarch64 cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Build x86_64 Release (-O2 -DNDEBUG, no sanitizers)
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNETGUARD_CTL_BUILD_TESTS=OFF \
+            -DNETGUARD_CTL_BUILD_BENCH=ON
+          cmake --build build-release --parallel
+
+      - name: Loopback Debug Smoke (HTTP Keep-Alive + Binary NG01 + AsyncLogger)
+        run: |
+          set -euo pipefail
+          LOG_FILE="/tmp/ngctl_ci_smoke.log"
+          rm -f "$LOG_FILE"
+          ./build-release/netguard-ctl --listen 127.0.0.1 --port 19080 --io-threads 2 \
+            --log-mode async --log-file "$LOG_FILE" --log-per-request --log-queue 65536 \
+            > /tmp/ngctl_srv.out 2>&1 &
+          SRV_PID=$!
+          sleep 0.3
+
+          echo "=== HTTP Keep-Alive Smoke (path=lo debug only) ==="
+          ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto http --mode keepalive \
+            --connections 32 --pipeline 1 --payload-bytes 128 --threads 2 --warmup-sec 1 --measure-sec 2
+
+          echo "=== Binary NG01 Keep-Alive Smoke (path=lo debug only) ==="
+          ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto binary --mode keepalive \
+            --connections 32 --pipeline 1 --payload-bytes 128 --threads 2 --warmup-sec 1 --measure-sec 2
+
+          kill -TERM "$SRV_PID"
+          wait "$SRV_PID"
+          cat /tmp/ngctl_srv.out
+          grep -q '"high_water_total":0' /tmp/ngctl_srv.out
+          grep -q '"log_drop_total":0' /tmp/ngctl_srv.out
+
+      - name: Cross-Compile for ARM64 (aarch64-linux-gnu)
+        run: |
+          cmake -S . -B build-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64-linux-gnu.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNETGUARD_CTL_BUILD_TESTS=OFF \
+            -DNETGUARD_CTL_BUILD_BENCH=ON
+          cmake --build build-arm64 --parallel
+
+      - name: Verify ARM64 Weak-Memory SpscQueue Under QEMU
+        run: |
+          qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-arm64/spsc_arm64_stress
