@@ -182,19 +182,23 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
             conn = sconn;
         }
 
-        // Fill output buffer past H (64KiB) to ~128KiB (< C) while peer doesn't read.
+        // Fill output buffer past H (64KiB) to 512KiB (< C=1MiB) so even after loopback
+        // asynchronously moves bytes into cfd's 256KiB kernel SO_RCVBUF, output_buffer_
+        // remains solidly above H (> 256KiB) and throttled until peer starts reading.
         std::string chunk(1024, 'T');
         std::size_t total_sent_wave1 = 0;
         loop->runInLoopSync([&]() {
-            while (conn->outputPendingBytes() < kH + 64 * 1024) {
+            while (conn->outputPendingBytes() < 512 * 1024) {
                 conn->send(chunk);
                 total_sent_wave1 += chunk.size();
             }
         });
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
 
         EXPECT_EQ(hw_calls.load(std::memory_order_acquire), 1);
         EXPECT_EQ(lw_calls.load(std::memory_order_acquire), 0);
         EXPECT_TRUE(conn->isWriteThrottled());
+        EXPECT_GE(conn->outputPendingBytes(), kH);
 
         // While throttled (EPOLLIN stripped), peer sends 100KiB and then stops writing!
         constexpr std::size_t kPeerBurst = 100 * 1024;
