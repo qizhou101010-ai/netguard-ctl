@@ -92,7 +92,7 @@ inline bool waitWritable(int fd, int timeout_ms = 2000) {
     return true;
 }
 
-inline bool sendAll(int fd, const void* data, std::size_t len, int timeout_ms = 2000) {
+inline bool sendAllBytes(int fd, const void* data, std::size_t len, int timeout_ms = 2000) {
     const auto* p = static_cast<const char*>(data);
     std::size_t off = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -124,7 +124,7 @@ inline bool sendAll(int fd, const void* data, std::size_t len, int timeout_ms = 
 }
 
 inline bool sendAll(int fd, std::string_view sv, int timeout_ms = 2000) {
-    return sendAll(fd, sv.data(), sv.size(), timeout_ms);
+    return sendAllBytes(fd, sv.data(), sv.size(), timeout_ms);
 }
 
 inline bool recvExact(int fd, std::string* out, std::size_t n_bytes, int timeout_ms = 2000) {

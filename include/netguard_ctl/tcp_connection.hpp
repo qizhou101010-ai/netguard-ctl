@@ -95,6 +95,8 @@ public:
     // Data & closing operations (safe to call from any thread).
     void send(const void* data, std::size_t len);
     void send(std::string_view sv) { send(sv.data(), sv.size()); }
+    void send(const char* cstr) { send(std::string_view(cstr)); }
+    void send(const std::string& data) { send(data.data(), data.size()); }
     void send(std::string&& data);
 
     // Graceful half-close of write side once output buffer drains.

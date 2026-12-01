@@ -155,14 +155,14 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
 
         // Header split 3+9 bytes, payload split in two pieces.
         std::string f3 = encodeBinaryFrame(1, 0, "split-payload-hello-world");
-        ASSERT_TRUE(sendAll(fd, f3.data(), 3));
+        ASSERT_TRUE(sendAllBytes(fd, f3.data(), 3));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        ASSERT_TRUE(sendAll(fd, f3.data() + 3, 9));
+        ASSERT_TRUE(sendAllBytes(fd, f3.data() + 3, 9));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         const std::size_t half = (f3.size() - 12) / 2;
-        ASSERT_TRUE(sendAll(fd, f3.data() + 12, half));
+        ASSERT_TRUE(sendAllBytes(fd, f3.data() + 12, half));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        ASSERT_TRUE(sendAll(fd, f3.data() + 12 + half, f3.size() - 12 - half));
+        ASSERT_TRUE(sendAllBytes(fd, f3.data() + 12 + half, f3.size() - 12 - half));
 
         uint16_t t3 = 0;
         std::string p3;
@@ -179,7 +179,7 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         int fd = connectBlocking(port);
         ASSERT_GE(fd, 0);
         char bad_hdr[12] = {'N', 'G', '0', '1', '\xFF', '\xFF', '\xFF', '\xFF', 1, 0, 0, 0};
-        ASSERT_TRUE(sendAll(fd, bad_hdr, sizeof(bad_hdr)));
+        ASSERT_TRUE(sendAllBytes(fd, bad_hdr, sizeof(bad_hdr)));
         EXPECT_TRUE(waitForEof(fd, 2000));
         ::close(fd);
         EXPECT_EQ(server.binaryFramesTotal(), frames_before);
@@ -195,7 +195,7 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         int fd = connectBlocking(port);
         ASSERT_GE(fd, 0);
         std::string full = encodeBinaryFrame(1, 0, std::string(100, 'Q'));
-        ASSERT_TRUE(sendAll(fd, full.data(), 12 + 10));
+        ASSERT_TRUE(sendAllBytes(fd, full.data(), 12 + 10));
         ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
         EXPECT_TRUE(waitForEof(fd, 2000));
         ::close(fd);
@@ -613,7 +613,7 @@ TEST(ReactorEdgeTest, BinaryFrame_OneByteFragmentsAndStickyAndOversize) {
         int fd = connectBlocking(server.boundPort());
         ASSERT_GE(fd, 0);
         char bad[22] = {'N', 'G', '0', '1', 0x00, 0x00, 0x00, 0x40, 1, 0, 0, 0};
-        ASSERT_TRUE(sendAll(fd, bad, sizeof(bad)));
+        ASSERT_TRUE(sendAllBytes(fd, bad, sizeof(bad)));
         EXPECT_TRUE(waitForEof(fd, 2000));
         ::close(fd);
     }
