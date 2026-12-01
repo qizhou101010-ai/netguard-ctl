@@ -3,6 +3,7 @@
 #include "netguard_ctl/async_logger.hpp"
 #include "netguard_ctl/binary_codec.hpp"
 #include "netguard_ctl/event_loop_thread.hpp"
+#include "netguard_ctl/fixed_ring.hpp"
 #include "netguard_ctl/http_codec.hpp"
 #include "netguard_ctl/tcp_server.hpp"
 
@@ -30,6 +31,10 @@ struct ControlPlaneConfig {
     std::size_t http_pipeline_high = 16;   // Pause EPOLLIN when parsed-unreplied >= 16
     std::size_t http_pipeline_resume = 8;  // Resume EPOLLIN + pending_ready_ when <= 8
     bool log_per_request = false;          // Enable fixed-length per-request logging (M3 L0/Lsync/Lasync)
+    std::size_t allowlist_ring_slots = 1024;
+    std::size_t allowlist_ring_bytes = 4 * 1024 * 1024;  // 4 MiB total preallocated across I/O shards
+    std::size_t alerts_ring_slots = 1024;
+    std::size_t alerts_ring_bytes = 2 * 1024 * 1024;     // 2 MiB total preallocated across I/O shards
 };
 
 // Thread-safe responder handle passed to custom HTTP handlers (supports both sync and deferred replies).
@@ -86,15 +91,15 @@ public:
     [[nodiscard]] std::size_t connectionCount() const noexcept;
     [[nodiscard]] uint64_t highWaterTotal() const noexcept;
     [[nodiscard]] uint64_t acceptEmfileTotal() const noexcept;
-    [[nodiscard]] uint64_t httpRequestsTotal() const noexcept {
-        return http_requests_total_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] uint64_t binaryFramesTotal() const noexcept {
-        return binary_frames_total_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint64_t httpRequestsTotal() const noexcept;
+    [[nodiscard]] uint64_t binaryFramesTotal() const noexcept;
     [[nodiscard]] AsyncLogger* logger() noexcept { return logger_.get(); }
     [[nodiscard]] EventLoop* mainLoop() noexcept { return main_loop_; }
     [[nodiscard]] TcpServer* tcpServer() noexcept { return server_.get(); }
+    [[nodiscard]] const ShardedFixedRing* alertsRing() const noexcept { return alerts_ring_.get(); }
+    [[nodiscard]] const ShardedFixedRing* allowlistRing() const noexcept {
+        return allowlist_ring_.get();
+    }
 
     // Default stub router used when no custom HTTP handler is installed.
     HttpResponse handleDefaultHttpRoute(const HttpRequest& req);
@@ -147,8 +152,17 @@ private:
                          bool keep_alive,
                          HttpResponse resp);
     std::size_t producerIdForLoop(EventLoop* loop) const noexcept;
+    std::size_t shardIdForLoop(EventLoop* loop) const noexcept;
+    HttpResponse handleDefaultHttpRouteOnShard(std::size_t shard_id, const HttpRequest& req);
+
+    struct alignas(64) ShardCounter {
+        std::atomic<uint64_t> http_requests{0};
+        std::atomic<uint64_t> binary_frames{0};
+    };
 
     ControlPlaneConfig config_;
+    std::size_t num_shards_{1};
+    std::unique_ptr<ShardCounter[]> shard_counters_;
     std::unique_ptr<AsyncLogger> logger_;
     std::unique_ptr<EventLoopThread> main_loop_thread_;
     EventLoop* main_loop_{nullptr};
@@ -159,16 +173,14 @@ private:
 
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
-    std::atomic<uint64_t> http_requests_total_{0};
-    std::atomic<uint64_t> binary_frames_total_{0};
 
     HttpHandler custom_http_handler_;
     BinaryHandler custom_binary_handler_;
 
-    // Lightweight in-memory control plane state for live allowlist / alerts.
-    mutable std::mutex state_mutex_;
-    std::vector<std::string> alerts_;
-    std::vector<std::string> allowlist_;
+    // Per-Reactor sharded preallocated fixed-slot rings (zero cross-Reactor contention on write,
+    // lock-free snapshot concatenation on GET /api/v1/alerts).
+    std::unique_ptr<ShardedFixedRing> alerts_ring_;
+    std::unique_ptr<ShardedFixedRing> allowlist_ring_;
 };
 
 }  // namespace netguard_ctl

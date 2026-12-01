@@ -97,8 +97,10 @@ std::string buildRequestWire(const BenchConfig& cfg) {
     }
     // HTTP/1.1 request: use GET /healthz when payload_bytes <= 128, else POST /api/v1/allowlist
     // so both 128B small-request and 4KiB body series match the M3 specification cleanly.
-    const std::string conn_hdr =
-        (cfg.mode == BenchMode::kKeepAlive) ? "keep-alive" : "close";
+    // Always keep Connection: keep-alive (even in --mode short) so the client — never the server —
+    // sends the first FIN via shutdown(SHUT_WR) after reading the response, keeping TIME_WAIT
+    // strictly inside ng_cli while ng_srv stays passive (~0 TIME_WAIT).
+    const std::string conn_hdr = "keep-alive";
     if (cfg.payload_bytes <= 128) {
         std::string req = "GET /healthz HTTP/1.1\r\nHost: netguard-ctl\r\nConnection: " +
                           conn_hdr + "\r\n";
@@ -127,11 +129,13 @@ struct ClientConn {
     int fd{-1};
     bool connecting{false};
     bool connected{false};
+    bool closing{false};
     std::string write_buf;
     std::size_t write_off{0};
     std::string read_buf;
     std::deque<Clock::time_point> inflight_ts;
     Clock::time_point next_sched_ts{};
+    Clock::time_point close_start_ts{};
     std::size_t ip_idx{0};
 };
 
@@ -204,6 +208,7 @@ void runWorker(std::size_t worker_idx,
         c.inflight_ts.clear();
         c.connecting = false;
         c.connected = false;
+        c.closing = false;
 
         int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
         if (fd < 0) {
@@ -377,14 +382,19 @@ void runWorker(std::size_t worker_idx,
             break;
         }
 
-        // If paced mode, pump any connection whose scheduled timestamp has arrived.
-        if (per_conn_interval_ns > 0.0) {
-            for (auto& c : conns) {
-                if (c.connected && c.inflight_ts.size() < cfg.pipeline && now >= c.next_sched_ts) {
-                    if (!pumpRequests(c, now)) {
-                        stats->errors += 1;
-                        openConn(c);
-                    }
+        // Check closing timeouts (short-mode passive FIN wait) and pump paced requests.
+        const std::size_t max_in_flight = (cfg.mode == BenchMode::kShort) ? 1 : cfg.pipeline;
+        for (auto& c : conns) {
+            if (c.closing && (now - c.close_start_ts > std::chrono::seconds(2))) {
+                if (now >= warmup_end) stats->errors += 1;
+                openConn(c);
+                continue;
+            }
+            if (per_conn_interval_ns > 0.0 && c.connected && !c.closing &&
+                c.inflight_ts.size() < max_in_flight && now >= c.next_sched_ts) {
+                if (!pumpRequests(c, now)) {
+                    if (now >= warmup_end) stats->errors += 1;
+                    openConn(c);
                 }
             }
         }
@@ -413,6 +423,31 @@ void runWorker(std::size_t worker_idx,
                     if (err == EADDRNOTAVAIL) stats->eaddrnotavail += 1;
                     else stats->errors += 1;
                     openConn(*c);
+                }
+                continue;
+            }
+
+            if (c->closing) {
+                if (rev & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) {
+                    bool peer_closed = false;
+                    while (true) {
+                        ssize_t r = ::recv(c->fd, tmp, sizeof(tmp), 0);
+                        if (r > 0) continue;
+                        if (r == 0) {
+                            peer_closed = true;
+                            break;
+                        }
+                        if (errno == EINTR) continue;
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        peer_closed = true;
+                        break;
+                    }
+                    if (peer_closed || (rev & (EPOLLERR | EPOLLHUP))) {
+                        openConn(*c);
+                        if (c->connected) {
+                            pumpRequests(*c, event_now);
+                        }
+                    }
                 }
                 continue;
             }
@@ -481,10 +516,18 @@ void runWorker(std::size_t worker_idx,
 
                 if (completed_short) {
                     // Client is ALWAYS active closer in short-connection mode (no SO_LINGER=0 RST).
-                    ::shutdown(c->fd, SHUT_WR);
-                    openConn(*c);
-                    if (c->connected) {
-                        pumpRequests(*c, event_now);
+                    // Request used HTTP/1.1 keep-alive so the server stays passive until our FIN;
+                    // wait for server's passive FIN (EOF) before closing & opening the next socket.
+                    if (peer_eof) {
+                        if (event_now >= warmup_end) stats->errors += 1;
+                        openConn(*c);
+                        if (c->connected) {
+                            pumpRequests(*c, event_now);
+                        }
+                    } else {
+                        ::shutdown(c->fd, SHUT_WR);
+                        c->closing = true;
+                        c->close_start_ts = event_now;
                     }
                     continue;
                 }
@@ -505,7 +548,9 @@ void runWorker(std::size_t worker_idx,
 
     for (auto& c : conns) {
         if (c.fd >= 0) {
-            ::shutdown(c.fd, SHUT_WR);
+            if (!c.closing) {
+                ::shutdown(c.fd, SHUT_WR);
+            }
             ::close(c.fd);
             c.fd = -1;
         }

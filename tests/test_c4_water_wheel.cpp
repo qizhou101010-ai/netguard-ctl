@@ -106,14 +106,15 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
         });
 
         const uint64_t rss_after = readVmRssKiB();
+        ASSERT_GT(rss_before, 0ULL);
+        ASSERT_GT(rss_after, 0ULL);
         EXPECT_TRUE(hit_close);
         EXPECT_TRUE(closed.load(std::memory_order_acquire));
         EXPECT_EQ(hw_calls.load(std::memory_order_acquire), 1);
         EXPECT_EQ(lw_calls.load(std::memory_order_acquire), 0);
         EXPECT_LE(max_pending_seen, kC);
-        if (rss_after > rss_before) {
-            EXPECT_LT(rss_after - rss_before, 8192ULL);
-        }
+        EXPECT_LT(rss_after, rss_before + 8192ULL)
+            << "rss_before=" << rss_before << " rss_after=" << rss_after;
 
         conn.reset();
         {

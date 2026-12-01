@@ -76,8 +76,13 @@ jobs:
       - name: Install native + aarch64 cross-compile dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ \
+          sudo apt-get install -y cmake ninja-build g++ iproute2 \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user
+
+      - name: Validate M3 Script Syntax
+        run: |
+          bash -n scripts/run_m3_bench_matrix.sh
+          bash -n scripts/profile_perf.sh
 
       - name: Build x86_64 Release (-O2 -DNDEBUG, no sanitizers)
         run: |
@@ -102,9 +107,24 @@ jobs:
           ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto http --mode keepalive \
             --connections 32 --pipeline 1 --payload-bytes 128 --threads 2 --warmup-sec 1 --measure-sec 2
 
+          echo "=== HTTP 4KiB POST Keep-Alive Smoke (sharded ring, path=lo debug only) ==="
+          ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto http --mode keepalive \
+            --connections 32 --pipeline 1 --payload-bytes 4096 --threads 2 --warmup-sec 1 --measure-sec 2
+
           echo "=== Binary NG01 Keep-Alive Smoke (path=lo debug only) ==="
           ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto binary --mode keepalive \
             --connections 32 --pipeline 1 --payload-bytes 128 --threads 2 --warmup-sec 1 --measure-sec 2
+
+          echo "=== HTTP Short-Connection Smoke (client active close, path=lo debug only) ==="
+          ./build-release/ngctl_bench --host 127.0.0.1 --port 19080 --proto http --mode short \
+            --connections 16 --pipeline 1 --payload-bytes 128 --threads 2 \
+            --warmup-sec 1 --measure-sec 2 --target-qps 400
+          sleep 0.1
+          SRV_TW=$(ss -Htan state time-wait '( sport = :19080 )' | wc -l)
+          CLI_TW=$(ss -Htan state time-wait '( dport = :19080 )' | wc -l)
+          echo "TIME_WAIT check: server(sport=:19080)=${SRV_TW}, client(dport=:19080)=${CLI_TW}"
+          test "$SRV_TW" -eq 0
+          test "$CLI_TW" -gt 100
 
           kill -TERM "$SRV_PID"
           wait "$SRV_PID"

@@ -1,5 +1,7 @@
 #include "netguard_ctl/control_plane.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -15,8 +17,20 @@ void HttpResponder::reply(HttpResponse resp) {
 }
 
 ControlPlaneServer::ControlPlaneServer(ControlPlaneConfig config)
-    : config_(std::move(config)) {
+    : config_(std::move(config)),
+      num_shards_(std::max<std::size_t>(1, config_.server.io_threads)),
+      shard_counters_(std::make_unique<ShardCounter[]>(num_shards_)) {
     logger_ = std::make_unique<AsyncLogger>(config_.logger);
+    alerts_ring_ = std::make_unique<ShardedFixedRing>(
+        num_shards_,
+        config_.alerts_ring_slots,
+        config_.alerts_ring_bytes,
+        /*min_bytes_per_shard=*/4096);
+    allowlist_ring_ = std::make_unique<ShardedFixedRing>(
+        num_shards_,
+        config_.allowlist_ring_slots,
+        config_.allowlist_ring_bytes,
+        /*min_bytes_per_shard=*/4096);
 }
 
 ControlPlaneServer::~ControlPlaneServer() {
@@ -98,6 +112,10 @@ std::size_t ControlPlaneServer::producerIdForLoop(EventLoop* loop) const noexcep
         return it->second;
     }
     return 0;
+}
+
+std::size_t ControlPlaneServer::shardIdForLoop(EventLoop* loop) const noexcept {
+    return producerIdForLoop(loop) % num_shards_;
 }
 
 void ControlPlaneServer::onConnection(TcpConnectionPtr conn) {
@@ -215,7 +233,8 @@ void ControlPlaneServer::processBinary(const TcpConnectionPtr& conn,
 
         // Complete frame received.
         conn->disarmAssemblyDeadline();
-        binary_frames_total_.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t shard_id = shardIdForLoop(conn->getLoop());
+        shard_counters_[shard_id].binary_frames.fetch_add(1, std::memory_order_relaxed);
 
         if (config_.log_per_request) {
             logger_->log(producerIdForLoop(conn->getLoop()),
@@ -234,13 +253,9 @@ void ControlPlaneServer::processBinary(const TcpConnectionPtr& conn,
                 BinaryFrame::kTypeEchoResponse, 0, frame.payload);
             conn->send(std::move(wire));
         } else if (frame.type == BinaryFrame::kTypeAlertIngest) {
-            {
-                std::lock_guard<std::mutex> lk(state_mutex_);
-                if (alerts_.size() >= 1024) {
-                    alerts_.erase(alerts_.begin());
-                }
-                alerts_.push_back(frame.payload);
-            }
+            const uint64_t ts_ns = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            alerts_ring_->push(shard_id, frame.payload, ts_ns);
             std::string ack = encodeBinaryFrame(BinaryFrame::kTypePolicyAck, 0, "ok");
             conn->send(std::move(ack));
         } else {
@@ -285,7 +300,8 @@ void ControlPlaneServer::processHttp(const TcpConnectionPtr& conn,
 
         // Complete HTTP request parsed!
         conn->disarmAssemblyDeadline();
-        http_requests_total_.fetch_add(1, std::memory_order_relaxed);
+        const std::size_t shard_id = shardIdForLoop(conn->getLoop());
+        shard_counters_[shard_id].http_requests.fetch_add(1, std::memory_order_relaxed);
 
         const uint64_t seq = sess->next_req_seq++;
         const bool head_only = (req.method == "HEAD");
@@ -331,7 +347,7 @@ void ControlPlaneServer::processHttp(const TcpConnectionPtr& conn,
 
             custom_http_handler_(conn, std::move(req), std::move(responder));
         } else {
-            HttpResponse resp = handleDefaultHttpRoute(req);
+            HttpResponse resp = handleDefaultHttpRouteOnShard(shard_id, req);
             finishHttpReply(conn, sess, seq, head_only, keep_alive, std::move(resp));
         }
 
@@ -427,6 +443,11 @@ void ControlPlaneServer::sendHttpErrorAndClose(const TcpConnectionPtr& conn,
 }
 
 HttpResponse ControlPlaneServer::handleDefaultHttpRoute(const HttpRequest& req) {
+    return handleDefaultHttpRouteOnShard(0, req);
+}
+
+HttpResponse ControlPlaneServer::handleDefaultHttpRouteOnShard(std::size_t shard_id,
+                                                               const HttpRequest& req) {
     HttpResponse resp;
     resp.status_code = 200;
     resp.reason = "OK";
@@ -440,20 +461,7 @@ HttpResponse ControlPlaneServer::handleDefaultHttpRoute(const HttpRequest& req) 
 
     if ((req.method == "GET" || req.method == "HEAD") && req.target == "/api/v1/alerts") {
         resp.content_type = "application/json";
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        if (alerts_.empty()) {
-            resp.body = "[]\n";
-        } else {
-            std::string out = "[";
-            for (std::size_t i = 0; i < alerts_.size(); ++i) {
-                if (i > 0) {
-                    out.push_back(',');
-                }
-                out.append(alerts_[i]);
-            }
-            out.append("]\n");
-            resp.body = std::move(out);
-        }
+        resp.body = alerts_ring_->snapshotJsonArray();
         return resp;
     }
 
@@ -474,11 +482,7 @@ HttpResponse ControlPlaneServer::handleDefaultHttpRoute(const HttpRequest& req) 
 
     if (req.method == "POST" && req.target == "/api/v1/allowlist") {
         if (!req.body.empty()) {
-            std::lock_guard<std::mutex> lk(state_mutex_);
-            if (allowlist_.size() >= 1024) {
-                allowlist_.erase(allowlist_.begin());
-            }
-            allowlist_.push_back(req.body);
+            allowlist_ring_->push(shard_id, req.body, 0);
         }
         resp.content_type = "text/plain";
         resp.body = "ok\n";
@@ -489,6 +493,22 @@ HttpResponse ControlPlaneServer::handleDefaultHttpRoute(const HttpRequest& req) 
     resp.reason = "Not Found";
     resp.body = "not found\n";
     return resp;
+}
+
+uint64_t ControlPlaneServer::httpRequestsTotal() const noexcept {
+    uint64_t sum = 0;
+    for (std::size_t i = 0; i < num_shards_; ++i) {
+        sum += shard_counters_[i].http_requests.load(std::memory_order_acquire);
+    }
+    return sum;
+}
+
+uint64_t ControlPlaneServer::binaryFramesTotal() const noexcept {
+    uint64_t sum = 0;
+    for (std::size_t i = 0; i < num_shards_; ++i) {
+        sum += shard_counters_[i].binary_frames.load(std::memory_order_acquire);
+    }
+    return sum;
 }
 
 uint16_t ControlPlaneServer::boundPort() const noexcept {

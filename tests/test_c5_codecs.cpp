@@ -1,5 +1,6 @@
 #include "netguard_ctl/binary_codec.hpp"
 #include "netguard_ctl/control_plane.hpp"
+#include "netguard_ctl/fixed_ring.hpp"
 #include "netguard_ctl/http_codec.hpp"
 #include "test_helpers.hpp"
 
@@ -184,10 +185,10 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         ::close(fd);
         EXPECT_EQ(server.binaryFramesTotal(), frames_before);
         const uint64_t rss_after = readVmRssKiB();
-        if (rss_after > rss_before) {
-            EXPECT_LT(rss_after - rss_before, 8192ULL)
-                << "rss_before=" << rss_before << " rss_after=" << rss_after;
-        }
+        ASSERT_GT(rss_before, 0ULL);
+        ASSERT_GT(rss_after, 0ULL);
+        EXPECT_LT(rss_after, rss_before + 8192ULL)
+            << "rss_before=" << rss_before << " rss_after=" << rss_after;
     }
 
     {
@@ -354,9 +355,11 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
 
             if (cases[i].check_rss) {
                 const uint64_t rss_after = readVmRssKiB();
-                if (rss_after > rss_before) {
-                    EXPECT_LT(rss_after - rss_before, 8192ULL);
-                }
+                ASSERT_GT(rss_before, 0ULL);
+                ASSERT_GT(rss_after, 0ULL);
+                EXPECT_LT(rss_after, rss_before + 8192ULL)
+                    << "case=" << i << " rss_before=" << rss_before
+                    << " rss_after=" << rss_after;
             }
         }
     }
@@ -567,6 +570,10 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         check_conn.reset();
 
         const uint64_t rss_after_16 = readVmRssKiB();
+        ASSERT_GT(rss_before, 0ULL);
+        ASSERT_GT(rss_after_16, 0ULL);
+        EXPECT_LT(rss_after_16, rss_before + 8192ULL)
+            << "rss_before=" << rss_before << " rss_after_16=" << rss_after_16;
         // Release responders one-by-one while draining responses on this thread in exact FIFO order.
         int released = 0;
         int received_ok = 0;
@@ -646,12 +653,11 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         EXPECT_LE(max_in_flight.load(std::memory_order_acquire), 16U);
 
         const uint64_t rss_after = readVmRssKiB();
-        if (rss_after > rss_before) {
-            EXPECT_LT(rss_after - rss_before, 8192ULL)
-                << "rss_before=" << rss_before
-                << " rss_after_16=" << rss_after_16
-                << " rss_after=" << rss_after;
-        }
+        ASSERT_GT(rss_after, 0ULL);
+        EXPECT_LT(rss_after, rss_before + 8192ULL)
+            << "rss_before=" << rss_before
+            << " rss_after_16=" << rss_after_16
+            << " rss_after=" << rss_after;
 
         {
             std::lock_guard<std::mutex> lk(conn_mu);
@@ -775,5 +781,279 @@ TEST(ReactorEdgeTest, HttpKeepAlive_ConsecutiveRequests) {
 
     EXPECT_TRUE(waitForEof(fd, 2000));
     ::close(fd);
+    server.stop();
+}
+
+// Grok A6 Regression #1: ShardedFixedRing O(1) wraparound overwrite, byte-budget eviction,
+// oversize clamp, and lock-free chronological JSON snapshot across shards.
+TEST(ControlPlaneRegression, FixedRing_WraparoundOverwriteAndSnapshotOrder) {
+    // Single-shard tight circular byte arena (4 slots, 16 bytes) forcing wraparound & eviction.
+    {
+        ShardedFixedRing ring(/*num_shards=*/1, /*total_slots=*/4, /*total_bytes=*/16,
+                              /*min_bytes_per_shard=*/16);
+        EXPECT_EQ(ring.snapshotJsonArray(), "[]\n");
+
+        ring.push(0, "111111", 1);  // 6B -> [0..6)
+        ring.push(0, "222222", 2);  // 6B -> [6..12)
+        EXPECT_EQ(ring.snapshotEntries(), (std::vector<std::string>{"111111", "222222"}));
+
+        // Next 6B pushes total to 18B > 16B -> evicts "111111" and wraps across end of arena!
+        ring.push(0, "333333", 3);
+        EXPECT_EQ(ring.snapshotEntries(), (std::vector<std::string>{"222222", "333333"}));
+        EXPECT_EQ(ring.snapshotJsonArray(), "[222222,333333]\n");
+
+        // Fill all 4 slots exactly (16B), then force slot-cap eviction on 5th push.
+        ring.push(0, "4444", 4);
+        ring.push(0, "5555", 5);
+        ring.push(0, "6666", 6);
+        ring.push(0, "7777", 7);
+        EXPECT_EQ(ring.snapshotEntries(),
+                  (std::vector<std::string>{"4444", "5555", "6666", "7777"}));
+
+        ring.push(0, "8888", 8);
+        EXPECT_EQ(ring.snapshotEntries(),
+                  (std::vector<std::string>{"5555", "6666", "7777", "8888"}));
+
+        // Payload exceeding arena_bytes is clamped safely without heap alloc or overflow.
+        ring.push(0, "ABCDEFGHIJKLMNOPQRST", 9);
+        EXPECT_EQ(ring.snapshotEntries(), (std::vector<std::string>{"ABCDEFGHIJKLMNOP"}));
+    }
+
+    // Multi-shard chronological merge and total_slots_cap trimming.
+    {
+        ShardedFixedRing mring(/*num_shards=*/4, /*total_slots=*/6, /*total_bytes=*/4096,
+                               /*min_bytes_per_shard=*/64);
+        for (int i = 1; i <= 8; ++i) {
+            mring.push(static_cast<std::size_t>((i - 1) % 4),
+                       "{\"id\":" + std::to_string(i) + "}",
+                       static_cast<uint64_t>(i * 10));
+        }
+        EXPECT_EQ(mring.snapshotJsonArray(),
+                  "[{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7},{\"id\":8}]\n");
+    }
+}
+
+// Grok A6 Regression #2: Sharded 4KiB POST /api/v1/allowlist + binary type=3 alert ingest +
+// concurrent GET /api/v1/alerts snapshot (bounded VmRSS under wraparound, TSan clean).
+TEST(ControlPlaneRegression, Sharded4KiBPostAndAlertIngestConcurrentSnapshot) {
+    // Part A: Continuous 4KiB POST ring wraparound keeps VmRSS strictly bounded.
+    {
+        ControlPlaneConfig cfg;
+        cfg.server.io_threads = 0;
+        cfg.logger.mode = LogMode::kOff;
+        cfg.allowlist_ring_slots = 64;
+        cfg.allowlist_ring_bytes = 256 * 1024;
+        cfg.alerts_ring_slots = 64;
+        cfg.alerts_ring_bytes = 256 * 1024;
+        ControlPlaneServer server(cfg);
+        server.start();
+
+        const std::string body(4096, 'P');
+        const std::string post_req =
+            "POST /api/v1/allowlist HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n"
+            "Content-Length: 4096\r\n\r\n" +
+            body;
+
+        int fd = connectBlocking(server.boundPort(), "127.0.0.1", 256 * 1024, 256 * 1024);
+        ASSERT_GE(fd, 0);
+        SimpleHttpReader reader{fd, {}};
+
+        // Warm up EventLoopThread ASan FakeStack before sampling VmRSS baseline.
+        for (int i = 0; i < 100; ++i) {
+            ASSERT_TRUE(sendAll(fd, post_req));
+            int st = 0;
+            std::string rb;
+            ASSERT_TRUE(reader.readResponse(&st, nullptr, &rb));
+            ASSERT_EQ(st, 200);
+        }
+
+        const uint64_t rss_before = readVmRssKiB();
+        ASSERT_GT(rss_before, 0ULL);
+
+        // 800 x 4KiB = 3.2MiB written into a 256KiB preallocated ring (12.5x wraparound).
+        for (int i = 0; i < 800; ++i) {
+            ASSERT_TRUE(sendAll(fd, post_req));
+            int st = 0;
+            std::string rb;
+            ASSERT_TRUE(reader.readResponse(&st, nullptr, &rb));
+            EXPECT_EQ(st, 200);
+            EXPECT_EQ(rb, "ok\n");
+        }
+
+        const uint64_t rss_after = readVmRssKiB();
+        ASSERT_GT(rss_after, 0ULL);
+        EXPECT_LT(rss_after, rss_before + 8192ULL)
+            << "rss_before=" << rss_before << " rss_after=" << rss_after;
+        EXPECT_EQ(server.allowlistRing()->approximateCount(), 64U);
+
+        ::close(fd);
+        server.stop();
+    }
+
+    // Part B: 4 Sub-Reactors under concurrent 4KiB POST, type=3 alert ingest, and GET /api/v1/alerts.
+    {
+        ControlPlaneConfig cfg;
+        cfg.server.io_threads = 4;
+        cfg.logger.mode = LogMode::kOff;
+        cfg.allowlist_ring_slots = 64;
+        cfg.allowlist_ring_bytes = 512 * 1024;
+        cfg.alerts_ring_slots = 64;
+        cfg.alerts_ring_bytes = 1024 * 1024;
+        ControlPlaneServer server(cfg);
+        server.start();
+        const uint16_t port = server.boundPort();
+
+        std::atomic<int> failures{0};
+        std::atomic<bool> writers_done{false};
+
+        auto runPostWorker = [&]() {
+            const std::string body(4096, 'A');
+            const std::string req =
+                "POST /api/v1/allowlist HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n"
+                "Content-Length: 4096\r\n\r\n" +
+                body;
+            int fd = connectBlocking(port, "127.0.0.1", 256 * 1024, 256 * 1024);
+            if (fd < 0) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            SimpleHttpReader reader{fd, {}};
+            for (int i = 0; i < 200; ++i) {
+                int st = 0;
+                std::string rb;
+                if (!sendAll(fd, req) || !reader.readResponse(&st, nullptr, &rb) || st != 200 ||
+                    rb != "ok\n") {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            ::close(fd);
+        };
+
+        std::thread post_t1(runPostWorker);
+        std::thread post_t2(runPostWorker);
+
+        std::thread alert_t([&]() {
+            int fd = connectBlocking(port, "127.0.0.1", 256 * 1024, 256 * 1024);
+            if (fd < 0) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            const std::string big_pad(32 * 1024, 'x');
+            for (int i = 0; i < 120; ++i) {
+                std::string alert = (i % 15 == 0)
+                                        ? ("{\"seq\":" + std::to_string(i) + ",\"pad\":\"" + big_pad + "\"}")
+                                        : ("{\"seq\":" + std::to_string(i) + ",\"sev\":\"high\"}");
+                std::string wire = encodeBinaryFrame(BinaryFrame::kTypeAlertIngest, 0, alert);
+                uint16_t ty = 0;
+                std::string ack;
+                if (!sendAll(fd, wire) || !recvBinaryFrame(fd, &ty, &ack) ||
+                    ty != BinaryFrame::kTypePolicyAck || ack != "ok") {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            std::string final_wire = encodeBinaryFrame(
+                BinaryFrame::kTypeAlertIngest, 0, "{\"seq\":9999,\"marker\":\"final\"}");
+            uint16_t ty = 0;
+            std::string ack;
+            if (!sendAll(fd, final_wire) || !recvBinaryFrame(fd, &ty, &ack) ||
+                ty != BinaryFrame::kTypePolicyAck || ack != "ok") {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            ::close(fd);
+        });
+
+        std::thread reader_t([&]() {
+            int fd = connectBlocking(port, "127.0.0.1", 256 * 1024, 512 * 1024);
+            if (fd < 0) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            SimpleHttpReader reader{fd, {}};
+            const std::string get_req =
+                "GET /api/v1/alerts HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n";
+            for (int i = 0; i < 80; ++i) {
+                int st = 0;
+                std::string rb;
+                if (!sendAll(fd, get_req) || !reader.readResponse(&st, nullptr, &rb, false, 3000) ||
+                    st != 200 || rb.size() < 3 || rb.front() != '[' ||
+                    rb.compare(rb.size() - 2, 2, "]\n") != 0) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                if (writers_done.load(std::memory_order_acquire) && i >= 10) {
+                    break;
+                }
+            }
+            ::close(fd);
+        });
+
+        post_t1.join();
+        post_t2.join();
+        alert_t.join();
+        writers_done.store(true, std::memory_order_release);
+        reader_t.join();
+
+        EXPECT_EQ(failures.load(std::memory_order_acquire), 0);
+
+        // Final snapshot must be valid JSON array containing the final ingested alert.
+        int fd = connectBlocking(port, "127.0.0.1", 64 * 1024, 512 * 1024);
+        ASSERT_GE(fd, 0);
+        SimpleHttpReader reader{fd, {}};
+        ASSERT_TRUE(sendAll(fd, "GET /api/v1/alerts HTTP/1.1\r\nHost: x\r\n\r\n"));
+        int st = 0;
+        std::string rb;
+        ASSERT_TRUE(reader.readResponse(&st, nullptr, &rb, false, 3000));
+        EXPECT_EQ(st, 200);
+        ASSERT_GE(rb.size(), 3U);
+        EXPECT_EQ(rb.front(), '[');
+        EXPECT_EQ(rb.substr(rb.size() - 2), "]\n");
+        EXPECT_NE(rb.find("\"marker\":\"final\""), std::string::npos);
+
+        ::close(fd);
+        server.stop();
+    }
+}
+
+// Grok A6 Regression #3: Short-connection M3 pattern (HTTP/1.1 keep-alive + client shutdown(SHUT_WR))
+// keeps the server strictly passive (never sending the first FIN), while C5 Connection: close stays active.
+TEST(ControlPlaneRegression, ShortConnClientActiveCloseLeavesServerPassive) {
+    ControlPlaneConfig cfg;
+    cfg.server.io_threads = 2;
+    cfg.logger.mode = LogMode::kOff;
+    ControlPlaneServer server(cfg);
+    server.start();
+    const uint16_t port = server.boundPort();
+
+    const std::string req =
+        "GET /healthz HTTP/1.1\r\nHost: netguard-ctl\r\nConnection: keep-alive\r\n\r\n";
+
+    for (int i = 0; i < 100; ++i) {
+        int fd = connectBlocking(port);
+        ASSERT_GE(fd, 0);
+        ASSERT_TRUE(sendAll(fd, req));
+
+        SimpleHttpReader reader{fd, {}};
+        int st = 0;
+        std::string body;
+        ASSERT_TRUE(reader.readResponse(&st, nullptr, &body));
+        EXPECT_EQ(st, 200);
+        EXPECT_EQ(body, "ok\n");
+
+        // Server must NOT have sent FIN first.
+        char probe = 0;
+        ssize_t r = ::recv(fd, &probe, 1, MSG_DONTWAIT);
+        EXPECT_EQ(r, -1);
+        EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+        // Client initiates active close via SHUT_WR; server responds with passive FIN.
+        ASSERT_EQ(::shutdown(fd, SHUT_WR), 0);
+        EXPECT_TRUE(waitForEof(fd, 1000));
+        ::close(fd);
+    }
+
+    ASSERT_TRUE(waitUntil([&]() { return server.connectionCount() == 0U; }));
+    EXPECT_EQ(server.httpRequestsTotal(), 100U);
     server.stop();
 }
