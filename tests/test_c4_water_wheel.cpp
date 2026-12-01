@@ -146,7 +146,7 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
 
         server.setConnectionCallback([&](TcpConnectionPtr conn) {
             if (conn->isConnected()) {
-                int min_sbuf = 16 * 1024;
+                int min_sbuf = 64 * 1024;
                 int big_rbuf = 512 * 1024;
                 ::setsockopt(conn->fd(), SOL_SOCKET, SO_SNDBUF, &min_sbuf, sizeof(min_sbuf));
                 ::setsockopt(conn->fd(), SOL_SOCKET, SO_RCVBUF, &big_rbuf, sizeof(big_rbuf));
@@ -166,12 +166,10 @@ TEST(NgCtl_C4, Explode_WaterAndWheel) {
         });
         server.start();
 
-        int cfd = connectBlocking(server.boundPort());
+        // Set SO_RCVBUF=128KiB (>= 2x loopback 64KB MSS) BEFORE connect() so TCP advertises
+        // a matching window without triggering Linux SWS 200ms zero-window persist stalls.
+        int cfd = connectBlocking(server.boundPort(), "127.0.0.1", 512 * 1024, 128 * 1024);
         ASSERT_GE(cfd, 0);
-        int min_rbuf = 16 * 1024;
-        int big_sbuf = 512 * 1024;
-        ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &min_rbuf, sizeof(min_rbuf));
-        ::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &big_sbuf, sizeof(big_sbuf));
 
         ASSERT_TRUE(waitUntil([&]() {
             std::lock_guard<std::mutex> lk(mu);
@@ -442,8 +440,8 @@ TEST(ReactorEdgeTest, LargeWriteTriggersEagainAndHighWaterMark) {
 
     server.setConnectionCallback([&](TcpConnectionPtr conn) {
         if (conn->isConnected()) {
-            int small = 16 * 1024;
-            ::setsockopt(conn->fd(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+            int sbuf = 64 * 1024;
+            ::setsockopt(conn->fd(), SOL_SOCKET, SO_SNDBUF, &sbuf, sizeof(sbuf));
             std::lock_guard<std::mutex> lk(mu);
             sconn = conn;
         }
@@ -457,10 +455,10 @@ TEST(ReactorEdgeTest, LargeWriteTriggersEagainAndHighWaterMark) {
     });
     server.start();
 
-    int cfd = connectBlocking(server.boundPort());
+    // Use SO_RCVBUF=128KiB (>= 2x loopback MSS) set before connect() to avoid Linux SWS 200ms
+    // zero-window persist stalls while still overflowing the kernel buffer on a 1MiB write.
+    int cfd = connectBlocking(server.boundPort(), "127.0.0.1", 0, 128 * 1024);
     ASSERT_GE(cfd, 0);
-    int small = 16 * 1024;
-    ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
 
     ASSERT_TRUE(waitUntil([&]() {
         std::lock_guard<std::mutex> lk(mu);

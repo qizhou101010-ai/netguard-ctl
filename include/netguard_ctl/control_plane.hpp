@@ -124,6 +124,7 @@ private:
         uint64_t next_send_seq{0};
         std::size_t in_flight_http{0};
         bool closing_after_response{false};
+        bool draining_buffered{false};
         std::vector<QueuedReply> ready_replies;
     };
 

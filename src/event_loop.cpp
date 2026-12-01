@@ -318,43 +318,45 @@ void EventLoop::enqueuePendingReady(Channel* channel, uint8_t mask, bool backoff
 }
 
 void EventLoop::doPendingFunctors() {
-    std::vector<Functor> functors;
+    executing_functors_.clear();
     calling_pending_functors_ = true;
     {
         std::lock_guard<std::mutex> lk(functor_mutex_);
-        functors.swap(pending_functors_);
+        executing_functors_.swap(pending_functors_);
     }
 
-    for (auto& fn : functors) {
+    for (auto& fn : executing_functors_) {
         fn();
     }
+    executing_functors_.clear();
     calling_pending_functors_ = false;
 }
 
 void EventLoop::dispatchPendingReady() {
-    std::vector<PendingReadyEntry> batch;
-    batch.swap(pending_ready_);
+    dispatching_ready_.clear();
+    dispatching_ready_.swap(pending_ready_);
 
-    for (auto& entry : batch) {
+    for (auto& entry : dispatching_ready_) {
         if (entry.channel != nullptr) {
             entry.channel->setPendingMask(0);
         }
     }
 
-    current_pending_batch_ = &batch;
+    current_pending_batch_ = &dispatching_ready_;
     struct BatchGuard {
         std::vector<PendingReadyEntry>** slot;
         ~BatchGuard() { *slot = nullptr; }
     } guard{&current_pending_batch_};
 
-    for (std::size_t i = 0; i < batch.size(); ++i) {
-        Channel* ch = batch[i].channel;
-        const uint8_t mask = batch[i].mask;
+    for (std::size_t i = 0; i < dispatching_ready_.size(); ++i) {
+        Channel* ch = dispatching_ready_[i].channel;
+        const uint8_t mask = dispatching_ready_[i].mask;
         if (ch == nullptr || mask == 0) {
             continue;
         }
         ch->handlePendingReady(mask);
     }
+    dispatching_ready_.clear();
 }
 
 bool EventLoop::hasPendingFunctors() const {

@@ -131,10 +131,12 @@ private:
 
     std::vector<Channel*> active_channels_;
     std::vector<PendingReadyEntry> pending_ready_;
+    std::vector<PendingReadyEntry> dispatching_ready_;
     std::vector<PendingReadyEntry>* current_pending_batch_{nullptr};
 
     mutable std::mutex functor_mutex_;
     std::vector<Functor> pending_functors_;
+    std::vector<Functor> executing_functors_;
 };
 
 }  // namespace netguard_ctl

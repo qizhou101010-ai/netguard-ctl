@@ -340,7 +340,7 @@ TEST(ReactorEdgeTest, GracefulStop_DrainsPendingWrites) {
     std::atomic<int> closed{0};
     server.setConnectionCallback([&](TcpConnectionPtr conn) {
         if (conn->isConnected()) {
-            int sbuf = 16 * 1024;
+            int sbuf = 64 * 1024;
             ::setsockopt(conn->fd(), SOL_SOCKET, SO_SNDBUF, &sbuf, sizeof(sbuf));
             conn->send(payload);
             queued.fetch_add(1, std::memory_order_release);
@@ -352,10 +352,8 @@ TEST(ReactorEdgeTest, GracefulStop_DrainsPendingWrites) {
 
     std::vector<int> clients;
     for (int i = 0; i < kConns; ++i) {
-        int fd = connectBlocking(server.boundPort());
+        int fd = connectBlocking(server.boundPort(), "127.0.0.1", 0, 128 * 1024);
         ASSERT_GE(fd, 0);
-        int rbuf = 16 * 1024;
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
         clients.push_back(fd);
     }
     ASSERT_TRUE(waitUntil([&]() { return queued.load(std::memory_order_acquire) == kConns; }));

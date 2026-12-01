@@ -392,11 +392,18 @@ void ControlPlaneServer::finishHttpReply(const TcpConnectionPtr& conn,
     }
 
     // Resume reading when parsed-unreplied drops to or below resume threshold (8).
+    // Immediately continue parsing bytes already in input_buffer_ so we don't fire a redundant
+    // readv() -> EAGAIN cycle when the pipeline refills straight back to high water (16).
     if (!sess->closing_after_response && conn->isReadPaused() &&
         sess->in_flight_http <= config_.http_pipeline_resume) {
         conn->resumeRead();
-        if (conn->inputBuffer()->readableBytes() > 0) {
-            conn->scheduleBufferedMessageDelivery();
+        if (conn->inputBuffer()->readableBytes() > 0 && !sess->draining_buffered) {
+            sess->draining_buffered = true;
+            struct DrainGuard {
+                bool* flag;
+                ~DrainGuard() { *flag = false; }
+            } dg{&sess->draining_buffered};
+            processHttp(conn, sess, conn->inputBuffer());
         }
     }
 }

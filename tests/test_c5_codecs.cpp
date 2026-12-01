@@ -475,6 +475,10 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
             all_reqs.append(one_req);
         }
 
+        SimpleHttpReader reader{fd, {}};
+        reader.buf.reserve(32 * 1024);
+        std::string drain_tmp(16384, '\0');
+
         const uint64_t rss_before = readVmRssKiB();
 
         // 33KiB easily fits in socket send buffer in a single burst on this thread
@@ -499,16 +503,14 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         check_conn.reset();
 
         // Release responders one-by-one while draining responses on this thread in exact FIFO order.
-        SimpleHttpReader reader{fd, {}};
         int released = 0;
         int received_ok = 0;
 
         auto drainAvailable = [&]() {
-            char tmp[16384];
             while (true) {
-                ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+                ssize_t n = ::recv(fd, drain_tmp.data(), drain_tmp.size(), MSG_DONTWAIT);
                 if (n > 0) {
-                    reader.buf.append(tmp, static_cast<std::size_t>(n));
+                    reader.buf.append(drain_tmp.data(), static_cast<std::size_t>(n));
                     continue;
                 }
                 break;

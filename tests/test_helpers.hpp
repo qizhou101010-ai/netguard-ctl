@@ -38,13 +38,22 @@ inline bool waitUntil(const std::function<bool()>& pred,
     return pred();
 }
 
-inline int connectBlocking(uint16_t port, const char* ip = "127.0.0.1") {
+inline int connectBlocking(uint16_t port,
+                           const char* ip = "127.0.0.1",
+                           int sndbuf = 0,
+                           int rcvbuf = 0) {
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
     int nodelay = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    if (sndbuf > 0) {
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    }
+    if (rcvbuf > 0) {
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    }
 
     struct sockaddr_in addr {};
     addr.sin_family = AF_INET;

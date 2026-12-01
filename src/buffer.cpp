@@ -98,28 +98,26 @@ const char* Buffer::findDoubleCRLF() const noexcept {
     return found == end ? nullptr : found;
 }
 
-ssize_t Buffer::readFd(int fd, std::size_t max_bytes, int* saved_errno) {
-    const std::size_t budget = std::min(max_bytes, kMaxReadvBytes);
-    if (budget == 0) {
-        return 0;
-    }
+namespace {
 
-    char extra_buf[kMaxReadvBytes];
-    const std::size_t writable = writableBytes();
+// Keep the 64 KiB stack scratch buffer in an out-of-line slow path so reads into
+// already-sized Buffers avoid touching a 64 KiB stack frame (and ASan fake-stack slots).
+[[gnu::noinline]] ssize_t readFdWithStackExtra(int fd,
+                                               char* buf_write,
+                                               std::size_t writable,
+                                               std::size_t budget,
+                                               Buffer* self,
+                                               int* saved_errno) {
+    char extra_buf[Buffer::kMaxReadvBytes];
 
     struct iovec vec[2];
     int iovcnt = 0;
-
-    if (writable >= budget) {
-        vec[0].iov_base = beginWrite();
-        vec[0].iov_len = budget;
-        iovcnt = 1;
-    } else if (writable == 0) {
+    if (writable == 0) {
         vec[0].iov_base = extra_buf;
         vec[0].iov_len = budget;
         iovcnt = 1;
     } else {
-        vec[0].iov_base = beginWrite();
+        vec[0].iov_base = buf_write;
         vec[0].iov_len = writable;
         vec[1].iov_base = extra_buf;
         vec[1].iov_len = budget - writable;
@@ -138,17 +136,44 @@ ssize_t Buffer::readFd(int fd, std::size_t max_bytes, int* saved_errno) {
     }
 
     const auto bytes = static_cast<std::size_t>(n);
-    if (writable >= budget) {
-        writer_index_ += bytes;
-    } else if (writable == 0) {
-        append(extra_buf, bytes);
+    if (writable == 0) {
+        self->append(extra_buf, bytes);
     } else if (bytes <= writable) {
-        writer_index_ += bytes;
+        self->hasWritten(bytes);
     } else {
-        writer_index_ = buffer_.size();
-        append(extra_buf, bytes - writable);
+        self->hasWritten(writable);
+        self->append(extra_buf, bytes - writable);
     }
     return n;
+}
+
+}  // namespace
+
+ssize_t Buffer::readFd(int fd, std::size_t max_bytes, int* saved_errno) {
+    const std::size_t budget = std::min(max_bytes, kMaxReadvBytes);
+    if (budget == 0) {
+        return 0;
+    }
+
+    const std::size_t writable = writableBytes();
+    if (writable >= budget) {
+        struct iovec vec {};
+        vec.iov_base = beginWrite();
+        vec.iov_len = budget;
+        const ssize_t n = ::readv(fd, &vec, 1);
+        if (n < 0) {
+            if (saved_errno != nullptr) {
+                *saved_errno = errno;
+            }
+            return n;
+        }
+        if (n > 0) {
+            writer_index_ += static_cast<std::size_t>(n);
+        }
+        return n;
+    }
+
+    return readFdWithStackExtra(fd, beginWrite(), writable, budget, this, saved_errno);
 }
 
 }  // namespace netguard_ctl
