@@ -462,35 +462,57 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         });
         pserver.start();
 
-        // Warm up pserver's fresh EventLoopThread with 1 request so one-time per-thread
-        // ASan FakeStack/shadow initialization is excluded from the 1000-request VmRSS delta.
+        // Warm up pserver's fresh EventLoopThread so GCC 13 libasan's one-time per-thread
+        // FakeStack ring buffers (1MiB per active size class for an 8MiB default stack) are
+        // faulted before taking the VmRSS baseline for the 1000-request pipelined burst.
         {
-            int warm_fd = connectBlocking(pserver.boundPort());
-            ASSERT_GE(warm_fd, 0);
-            ASSERT_TRUE(sendAll(warm_fd, "GET /healthz HTTP/1.1\r\nHost: warm\r\n\r\n", 2000));
-            ASSERT_TRUE(waitUntil([&]() {
-                std::lock_guard<std::mutex> lk(hold_mu);
-                return !held.empty();
-            }, std::chrono::milliseconds(2000)));
-            HeldReq warm_item;
-            {
-                std::lock_guard<std::mutex> lk(hold_mu);
-                warm_item = std::move(held.front());
-                held.pop_front();
+            constexpr int kWarmReqs = 1000;
+            const std::string warm_req = "GET /healthz HTTP/1.1\r\nHost: warm\r\n\r\n";
+            std::string warm_burst;
+            warm_burst.reserve(warm_req.size() * kWarmReqs);
+            for (int i = 0; i < kWarmReqs; ++i) {
+                warm_burst.append(warm_req);
             }
-            HttpResponse wr;
-            wr.status_code = 200;
-            wr.reason = "OK";
-            wr.body = "warm\n";
-            cur_in_flight.fetch_sub(1, std::memory_order_acq_rel);
-            warm_item.responder.reply(std::move(wr));
+            int warm_fd = connectBlocking(pserver.boundPort(), "127.0.0.1", 512 * 1024, 512 * 1024);
+            ASSERT_GE(warm_fd, 0);
+            ASSERT_TRUE(sendAll(warm_fd, warm_burst, 2000));
 
-            SimpleHttpReader warm_reader{warm_fd, {}};
-            int wst = 0;
-            std::string wbody;
-            ASSERT_TRUE(warm_reader.readResponse(&wst, nullptr, &wbody, false, 2000));
-            EXPECT_EQ(wst, 200);
-            EXPECT_EQ(wbody, "warm\n");
+            std::string warm_tmp(16384, '\0');
+            std::string warm_rx;
+            warm_rx.reserve(32 * 1024);
+            int warm_released = 0;
+            const auto warm_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            while (warm_released < kWarmReqs && std::chrono::steady_clock::now() < warm_deadline) {
+                HeldReq warm_item;
+                bool got = false;
+                {
+                    std::lock_guard<std::mutex> lk(hold_mu);
+                    if (!held.empty()) {
+                        warm_item = std::move(held.front());
+                        held.pop_front();
+                        got = true;
+                    }
+                }
+                if (got) {
+                    HttpResponse wr;
+                    wr.status_code = 200;
+                    wr.reason = "OK";
+                    wr.body = "warm\n";
+                    cur_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    warm_item.responder.reply(std::move(wr));
+                    ++warm_released;
+                    if ((warm_released & 15) == 0) {
+                        while (::recv(warm_fd, warm_tmp.data(), warm_tmp.size(), MSG_DONTWAIT) > 0) {
+                        }
+                    }
+                } else {
+                    while (::recv(warm_fd, warm_tmp.data(), warm_tmp.size(), MSG_DONTWAIT) > 0) {
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            ASSERT_EQ(warm_released, kWarmReqs);
             ::close(warm_fd);
             ASSERT_TRUE(waitUntil([&]() { return pserver.connectionCount() == 0U; },
                                   std::chrono::milliseconds(2000)));
@@ -544,6 +566,7 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         EXPECT_FALSE(channel_reading);
         check_conn.reset();
 
+        const uint64_t rss_after_16 = readVmRssKiB();
         // Release responders one-by-one while draining responses on this thread in exact FIFO order.
         int released = 0;
         int received_ok = 0;
@@ -625,7 +648,9 @@ TEST(NgCtl_C5, Explode_CodecBoundaries) {
         const uint64_t rss_after = readVmRssKiB();
         if (rss_after > rss_before) {
             EXPECT_LT(rss_after - rss_before, 8192ULL)
-                << "rss_before=" << rss_before << " rss_after=" << rss_after;
+                << "rss_before=" << rss_before
+                << " rss_after_16=" << rss_after_16
+                << " rss_after=" << rss_after;
         }
 
         {
